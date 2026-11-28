@@ -59,15 +59,8 @@ interface HTMLTableCellElement extends Pick<
   | "width"
 > {}
 
-// A row the table's own query matched sits inside the table, so it has a
-// parent; reading through null threw this TypeError before.
-function rowParent(row: Element) {
-  const parent = row.parentNode;
-  if (!parent) throw new TypeError("table row has no parent");
-  return parent;
-}
-// The owner document's createElement makes the new row or cell: the page
-// document or a DetachedDocument, which wrap an HTML tr or td with these
+// The owner document's createElement makes the new section, row or cell: the
+// page document or a DetachedDocument, which wrap the HTML element with these
 // classes. Only a page that replaced createElement can fail the check.
 function created<T extends object>(cls: { prototype: T }, el: object, tag: string): T {
   if (!cls.prototype.isPrototypeOf(el)) {
@@ -78,38 +71,230 @@ function created<T extends object>(cls: { prototype: T }, el: object, tag: strin
 function rangeError(method: string, index: number): DOMException {
   return new DOMException(method + ": index " + index + " out of range", "IndexSizeError");
 }
+// WebIDL long: ToInt32, with an omitted argument as the given default.
+function toLong(index: number | undefined, dflt: number): number {
+  return index === undefined ? dflt : Number(index) | 0;
+}
+
+const ROW = ["tr"] as const;
+const CELLS = ["td", "th"] as const;
+const SECTIONS = ["thead", "tbody", "tfoot"] as const;
+
+// The table model counts only HTML elements: a foreign tr or caption is not one.
+function isHtml(el: Element, localName: string): boolean {
+  return el.localName === localName && el.namespaceURI === HTML_NS;
+}
+function htmlChildren(parent: Element, names: readonly string[]): Element[] {
+  const out: Element[] = [];
+  for (const kid of Array.from<Element>(parent.children)) {
+    if (kid.namespaceURI === HTML_NS && names.includes(kid.localName)) out.push(kid);
+  }
+  return out;
+}
+function firstHtmlChild(parent: Element, localName: string): Element | null {
+  for (const kid of Array.from<Element>(parent.children)) {
+    if (isHtml(kid, localName)) return kid;
+  }
+  return null;
+}
+// The table's rows: thead rows, then rows that are children of the table or a
+// tbody, then tfoot rows. https://html.spec.whatwg.org/#dom-table-rows
+function tableRows(table: Element): Element[] {
+  const head: Element[] = [];
+  const body: Element[] = [];
+  const foot: Element[] = [];
+  for (const kid of Array.from<Element>(table.children)) {
+    if (kid.namespaceURI !== HTML_NS) continue;
+    const name = kid.localName;
+    if (name === "tr") body.push(kid);
+    else if (name === "thead") head.push(...htmlChildren(kid, ROW));
+    else if (name === "tbody") body.push(...htmlChildren(kid, ROW));
+    else if (name === "tfoot") foot.push(...htmlChildren(kid, ROW));
+  }
+  return [...head, ...body, ...foot];
+}
+
+// rows, tBodies and cells are [SameObject].
+const rowsCollections = new WeakMap<object, Idl.HTMLCollection>();
+const tBodiesCollections = new WeakMap<object, Idl.HTMLCollection>();
+const cellsCollections = new WeakMap<object, Idl.HTMLCollection>();
+function sameCollection(
+  cache: WeakMap<object, Idl.HTMLCollection>,
+  owner: object,
+  getList: () => Element[],
+): Idl.HTMLCollection {
+  let coll = cache.get(owner);
+  if (!coll) {
+    coll = makeHtmlCollection(getList);
+    cache.set(owner, coll);
+  }
+  return coll;
+}
+
+// deleteRow and deleteCell: -1 removes the last item, if any.
+function deleteAt(method: string, items: Element[], index: number): void {
+  if (index < -1 || index >= items.length) throw rangeError(method, index);
+  const victim = index === -1 ? items[items.length - 1] : items[index];
+  victim?.parentNode?.removeChild(victim);
+}
+// The section's and row's insertRow and insertCell.
+function insertChildAt<T extends Element>(
+  parent: Element,
+  method: string,
+  items: Element[],
+  index: number,
+  make: () => T,
+): T {
+  if (index < -1 || index > items.length) throw rangeError(method, index);
+  const el = make();
+  if (index === -1 || index === items.length) parent.appendChild(el);
+  else parent.insertBefore(el, items[index]);
+  return el;
+}
+
+// The caption, tHead and tFoot setters: null, or an element of the given interface.
+function checkSetterValue<T extends object>(
+  attr: string,
+  cls: { prototype: T },
+  value: unknown,
+): T | null {
+  if (value === null || value === undefined) return null;
+  if (!cls.prototype.isPrototypeOf(value)) {
+    throw new TypeError(
+      `Failed to set the '${attr}' property on 'HTMLTableElement': the value is not of the right type.`,
+    );
+  }
+  return value as T;
+}
+// A new thead goes before the first element child that is not an HTML caption or colgroup.
+// https://html.spec.whatwg.org/#dom-table-createthead
+function theadSlot(table: Element): Element | null {
+  for (const kid of Array.from<Element>(table.children)) {
+    if (!isHtml(kid, "caption") && !isHtml(kid, "colgroup")) return kid;
+  }
+  return null;
+}
+
+type Caption = InstanceType<typeof HTMLTableCaptionElement>;
 
 class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLTableElement");
   }
-  get rows(): Idl.HTMLCollection {
-    return makeHtmlCollection(() => Array.from<Element>(this.querySelectorAll("tr")));
+  get caption(): Caption | null {
+    return firstHtmlChild(this, "caption") as Caption | null;
   }
+  set caption(value: Caption | null) {
+    const caption = checkSetterValue("caption", HTMLTableCaptionElement, value);
+    this.deleteCaption();
+    if (caption) this.insertBefore(caption, this.firstChild);
+  }
+  createCaption(): Caption {
+    const existing = this.caption;
+    if (existing) return existing;
+    const doc = elementDocument(this);
+    const caption = created(HTMLTableCaptionElement, doc.createElement("caption"), "caption");
+    this.insertBefore(caption, this.firstChild);
+    return caption;
+  }
+  deleteCaption(): void {
+    const caption = this.caption;
+    if (caption) this.removeChild(caption);
+  }
+  get tHead(): HTMLTableSectionElement | null {
+    return firstHtmlChild(this, "thead") as HTMLTableSectionElement | null;
+  }
+  set tHead(value: HTMLTableSectionElement | null) {
+    const thead = checkSetterValue("tHead", HTMLTableSectionElement, value);
+    if (thead && !isHtml(thead, "thead")) {
+      throw new DOMException(
+        "tHead: the new value is not a thead element",
+        "HierarchyRequestError",
+      );
+    }
+    this.deleteTHead();
+    if (thead) this.insertBefore(thead, theadSlot(this));
+  }
+  createTHead(): HTMLTableSectionElement {
+    const existing = this.tHead;
+    if (existing) return existing;
+    const doc = elementDocument(this);
+    const thead = created(HTMLTableSectionElement, doc.createElement("thead"), "thead");
+    this.insertBefore(thead, theadSlot(this));
+    return thead;
+  }
+  deleteTHead(): void {
+    const thead = this.tHead;
+    if (thead) this.removeChild(thead);
+  }
+  get tFoot(): HTMLTableSectionElement | null {
+    return firstHtmlChild(this, "tfoot") as HTMLTableSectionElement | null;
+  }
+  set tFoot(value: HTMLTableSectionElement | null) {
+    const tfoot = checkSetterValue("tFoot", HTMLTableSectionElement, value);
+    if (tfoot && !isHtml(tfoot, "tfoot")) {
+      throw new DOMException(
+        "tFoot: the new value is not a tfoot element",
+        "HierarchyRequestError",
+      );
+    }
+    this.deleteTFoot();
+    if (tfoot) this.appendChild(tfoot);
+  }
+  createTFoot(): HTMLTableSectionElement {
+    const existing = this.tFoot;
+    if (existing) return existing;
+    const doc = elementDocument(this);
+    const tfoot = created(HTMLTableSectionElement, doc.createElement("tfoot"), "tfoot");
+    this.appendChild(tfoot);
+    return tfoot;
+  }
+  deleteTFoot(): void {
+    const tfoot = this.tFoot;
+    if (tfoot) this.removeChild(tfoot);
+  }
+  get tBodies(): Idl.HTMLCollection {
+    return sameCollection(tBodiesCollections, this, () => htmlChildren(this, ["tbody"]));
+  }
+  // The new tbody goes right after the last tbody child, or at the end.
+  createTBody(): HTMLTableSectionElement {
+    const doc = elementDocument(this);
+    const tbody = created(HTMLTableSectionElement, doc.createElement("tbody"), "tbody");
+    const bodies = htmlChildren(this, ["tbody"]);
+    const last = bodies[bodies.length - 1];
+    this.insertBefore(tbody, last ? last.nextSibling : null);
+    return tbody;
+  }
+  get rows(): Idl.HTMLCollection {
+    return sameCollection(rowsCollections, this, () => tableRows(this));
+  }
+  // https://html.spec.whatwg.org/#dom-table-insertrow
   insertRow(index?: number): HTMLTableRowElement {
-    const idx = index === undefined || index === -1 ? -1 : index | 0;
+    const idx = toLong(index, -1);
+    const rows = tableRows(this);
+    if (idx < -1 || idx > rows.length) throw rangeError("insertRow", idx);
     const doc = elementDocument(this);
     const tr = created(HTMLTableRowElement, doc.createElement("tr"), "tr");
-    // A table with no rows puts the first row in a tbody, creating one if needed.
-    // https://html.spec.whatwg.org/#dom-table-insertrow
-    const rows = this.querySelectorAll("tr");
     if (rows.length === 0) {
-      const tbody = this.querySelector("tbody") ?? this.appendChild(doc.createElement("tbody"));
-      tbody.appendChild(tr);
+      const bodies = htmlChildren(this, ["tbody"]);
+      const last = bodies[bodies.length - 1];
+      if (last) {
+        last.appendChild(tr);
+      } else {
+        const tbody = created(HTMLTableSectionElement, doc.createElement("tbody"), "tbody");
+        tbody.appendChild(tr);
+        this.appendChild(tbody);
+      }
     } else if (idx === -1 || idx === rows.length) {
-      rowParent(rows[rows.length - 1]).appendChild(tr);
+      rows[rows.length - 1].parentNode?.appendChild(tr);
     } else {
-      if (idx < 0 || idx > rows.length) throw rangeError("insertRow", idx);
-      rowParent(rows[idx]).insertBefore(tr, rows[idx]);
+      rows[idx].parentNode?.insertBefore(tr, rows[idx]);
     }
     return tr;
   }
   deleteRow(index: number): void {
-    const rows = this.querySelectorAll("tr");
-    const i = index === -1 ? rows.length - 1 : index | 0;
-    if (i < 0 || i >= rows.length) throw rangeError("deleteRow", i);
-    rowParent(rows[i]).removeChild(rows[i]);
+    deleteAt("deleteRow", tableRows(this), toLong(index, 0));
   }
 }
 
@@ -119,25 +304,16 @@ class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectio
     checkInternalConstruct(token, "HTMLTableSectionElement");
   }
   get rows(): Idl.HTMLCollection {
-    return makeHtmlCollection(() => Array.from<Element>(this.querySelectorAll(":scope > tr")));
+    return sameCollection(rowsCollections, this, () => htmlChildren(this, ROW));
   }
   insertRow(index?: number): HTMLTableRowElement {
-    const idx = index === undefined || index === -1 ? -1 : index | 0;
-    const tr = created(HTMLTableRowElement, elementDocument(this).createElement("tr"), "tr");
-    const rows = this.querySelectorAll(":scope > tr");
-    if (idx === -1 || idx === rows.length) {
-      this.appendChild(tr);
-    } else {
-      if (idx < 0 || idx > rows.length) throw rangeError("insertRow", idx);
-      this.insertBefore(tr, rows[idx]);
-    }
-    return tr;
+    const doc = elementDocument(this);
+    return insertChildAt(this, "insertRow", htmlChildren(this, ROW), toLong(index, -1), () =>
+      created(HTMLTableRowElement, doc.createElement("tr"), "tr"),
+    );
   }
   deleteRow(index: number): void {
-    const rows = this.querySelectorAll(":scope > tr");
-    const i = index === -1 ? rows.length - 1 : index | 0;
-    if (i < 0 || i >= rows.length) throw rangeError("deleteRow", i);
-    this.removeChild(rows[i]);
+    deleteAt("deleteRow", htmlChildren(this, ROW), toLong(index, 0));
   }
 }
 
@@ -146,28 +322,40 @@ class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLTableRowElement");
   }
+  // The row's index in its table's rows, when the parent is the table or one
+  // of its sections. https://html.spec.whatwg.org/#dom-tr-rowindex
+  get rowIndex(): number {
+    const parent = this.parentElement;
+    if (!parent || parent.namespaceURI !== HTML_NS) return -1;
+    let table: Element | null = null;
+    if (parent.localName === "table") table = parent;
+    else if ((SECTIONS as readonly string[]).includes(parent.localName)) {
+      const grand = parent.parentElement;
+      if (grand && isHtml(grand, "table")) table = grand;
+    }
+    return table ? tableRows(table).indexOf(this) : -1;
+  }
+  // https://html.spec.whatwg.org/#dom-tr-sectionrowindex
+  get sectionRowIndex(): number {
+    const parent = this.parentElement;
+    if (!parent || parent.namespaceURI !== HTML_NS) return -1;
+    if (parent.localName === "table") return tableRows(parent).indexOf(this);
+    if ((SECTIONS as readonly string[]).includes(parent.localName)) {
+      return htmlChildren(parent, ROW).indexOf(this);
+    }
+    return -1;
+  }
   get cells(): Idl.HTMLCollection {
-    return makeHtmlCollection(() =>
-      Array.from<Element>(this.querySelectorAll(":scope > td, :scope > th")),
-    );
+    return sameCollection(cellsCollections, this, () => htmlChildren(this, CELLS));
   }
   insertCell(index?: number): HTMLTableCellElement {
-    const idx = index === undefined || index === -1 ? -1 : index | 0;
-    const td = created(HTMLTableCellElement, elementDocument(this).createElement("td"), "td");
-    const cells = this.querySelectorAll(":scope > td, :scope > th");
-    if (idx === -1 || idx === cells.length) {
-      this.appendChild(td);
-    } else {
-      if (idx < 0 || idx > cells.length) throw rangeError("insertCell", idx);
-      this.insertBefore(td, cells[idx]);
-    }
-    return td;
+    const doc = elementDocument(this);
+    return insertChildAt(this, "insertCell", htmlChildren(this, CELLS), toLong(index, -1), () =>
+      created(HTMLTableCellElement, doc.createElement("td"), "td"),
+    );
   }
   deleteCell(index: number): void {
-    const cells = this.querySelectorAll(":scope > td, :scope > th");
-    const i = index === -1 ? cells.length - 1 : index | 0;
-    if (i < 0 || i >= cells.length) throw rangeError("deleteCell", i);
-    this.removeChild(cells[i]);
+    deleteAt("deleteCell", htmlChildren(this, CELLS), toLong(index, 0));
   }
 }
 
